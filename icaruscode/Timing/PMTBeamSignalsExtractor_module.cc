@@ -262,6 +262,8 @@ private:
 
   std::map<std::string, std::map<std::string, SignalData>> fBeamSignals;
   std::map<std::string, BeamSignalCollectionPtr> fSignalCollection;
+  std::map<std::string, double> fRWMTimeShifts;
+  std::map<std::string, std::string> fRWMBoardByCrate;
 };
 
 // -----------------------------------------------------------------------------
@@ -287,6 +289,7 @@ icarus::timing::PMTBeamSignalsExtractor::PMTBeamSignalsExtractor(fhicl::Paramete
   // Call appropriate produces<>() functions here.
   produces<std::vector<sbn::timing::PMTBeamSignal>>("RWM");
   produces<std::vector<sbn::timing::PMTBeamSignal>>("EW");
+  produces<std::vector<double>>("PMTTimeShift");
 }
 
 // -----------------------------------------------------------------------------
@@ -356,6 +359,9 @@ void icarus::timing::PMTBeamSignalsExtractor::produce(art::Event &e)
   fBeamSignals.clear();
   fSignalCollection[fRWMlabel.instance()] = std::make_unique<BeamSignalCollection>();
   fSignalCollection[fEWlabel.instance()] = std::make_unique<BeamSignalCollection>();
+  fRWMTimeShifts.clear();
+  fRWMBoardByCrate.clear();
+  auto timeShifts = std::make_unique<std::vector<double>>(fNPMTChannels, 0.0);
 
   // extract meta event information
   m_run = e.id().run();
@@ -417,9 +423,21 @@ void icarus::timing::PMTBeamSignalsExtractor::produce(art::Event &e)
   associateBeamSignalsToChannels(fRWMlabel);
   associateBeamSignalsToChannels(fEWlabel);
 
+  // Populate the PMTTimeShift data product
+  // This implementation only shifts times corresponding to the board in which
+  // the bad RWM time was read. Presumably this is board C.
+  for (auto const& [crate, delta] : fRWMTimeShifts) {
+    std::string const& board = fRWMBoardByCrate.at(crate);
+    int const fragID = fBoardEffFragmentID.at(board);
+    for (auto const& pmtinfo : fChannelMap.getPMTchannelInfo(fragID)) {
+      timeShifts->at(pmtinfo.channelID) = delta;
+    }
+  }
+
   // place data products in the stream
   e.put(std::move(fSignalCollection[fRWMlabel.instance()]), "RWM");
   e.put(std::move(fSignalCollection[fEWlabel.instance()]), "EW");
+  e.put(std::move(timeShifts), "PMTTimeShift");
 }
 
 // -----------------------------------------------------------------------------
@@ -455,6 +473,10 @@ void icarus::timing::PMTBeamSignalsExtractor::extractBeamSignalTime(art::Event &
     unsigned int channel = wave.ChannelNumber();
     double wfstart = tstart.value();
     std::string crate = getCrate(channel);
+
+    if(l == fRWMlabel.instance()){
+      fRWMBoardByCrate[crate] = getDigitizerLabel(channel);
+    }
 
     // if nothing is found, first sample is returned (0)
     double sample = fPulseStartExtractor.extractStart(wave.Waveform());
@@ -512,24 +534,41 @@ void icarus::timing::PMTBeamSignalsExtractor::filterBeamSignalsByCryostat(
   double median = TMath::Median(times.size(), times.data());
   double mean = TMath::Mean(times.size(), times.data());
   double stddev = stdDev(times, mean);
+  std::vector<double> rwmTimes;
 
-  for (auto const& [crate, signal] : fBeamSignals[l]){
-    
+  for (auto const& [crate, signal] : fBeamSignals[l]){    
     // skip the other cryostat
     if( crate[0] != c) continue; 
     double t = signal.itime_abs;
-    
+    if (t != sbn::timing::NoTime && std::isfinite(t)) rwmTimes.push_back(t);
     // if the current signal is more than 2 standard deviations away, substitute it with the median
     // this affects both missing signals (whose value is currently sbn::timing::NoTime)
     // and distorted signal for which the time extraction is skewed
-    if ( std::fabs(t-median) > 2*stddev )
-    { 
-      fBeamSignals[l][crate].time_abs = median; 
-      fBeamSignals[l][crate].time = median - ftriggerTime;
+    if ( std::fabs(t-median) > 2*stddev ){ 
+      std::cout << "Disabled stddev based consensus filtering... would've changed this time by "
+                << fBeamSignals[l][crate].time_abs - median << " microseconds." << std::endl;
+      //fBeamSignals[l][crate].time_abs = median; 
+      //fBeamSignals[l][crate].time = median - ftriggerTime;
+      continue;  //disabled this implementation for now
     }
-
   } 
 
+  auto [minIt, maxIt] = std::minmax_element(rwmTimes.begin(), rwmTimes.end());
+  double minRWM = *minIt;
+  double maxRWM = *maxIt;
+  constexpr double threshold = 0.007;
+  // if the spread of RWM times in an event (per cryostat) exceeds 7 nanoseconds, collapse those times
+  // to the minimum (first) RWM time available in the set. Also, save the times by which each PMT crate
+  // was modified to later propagate these corrections to the PMT hit times
+  if (maxRWM - minRWM >= threshold) {
+    for (auto& [crate, signal] : fBeamSignals[l]) {
+      //skip the other cryostat
+      if( crate[0] != c) continue;
+      fRWMTimeShifts[crate] = minRWM - signal.time_abs; // should always be <= 0. 
+      signal.time_abs = minRWM;
+      signal.time = minRWM - ftriggerTime;
+    }
+  }
 }
 
 // -----------------------------------------------------------------------------
